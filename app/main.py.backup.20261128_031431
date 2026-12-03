@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""
+Thermal Tracking System Dashboard
+
+UART status format:
+BLACKPILL=ONLINE,BLUEPILL=ONLINE,HB=12,SPI=OK
+
+Sensor telemetry format:
+THERMAL,S1=1200,S2=1300,S3=1400,DIR=LEFT,SERVO=1500,SPI=OK
+
+The Raspberry Pi communicates with the Black Pill through UART.
+SPI communication takes place between the Black Pill and Blue Pill.
+"""
+
+import sys
+from pathlib import Path
+from datetime import datetime
+
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QMainWindow,
+    QWidget,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QHBoxLayout,
+    QGridLayout,
+    QFrame,
+    QTextEdit,
+    QLineEdit,
+    QMessageBox,
+)
+
+try:
+    import serial
+except ImportError:
+    serial = None
+
+
+# ---------------------------------------------------------
+# CONFIGURATION
+# ---------------------------------------------------------
+
+PORT_DEFAULT = "/dev/serial0"
+BAUD = 115200
+
+PROJECT_DIR = Path.home() / "thermal_tracking_system"
+LOG_PATH = PROJECT_DIR / "logs" / "system_live.log"
+
+BLACK = "#000000"
+WHITE = "#FFFFFF"
+BLUE = "#65D9FF"
+RED = "#FF3030"
+GREY = "#777777"
+
+
+# ---------------------------------------------------------
+# UART READER THREAD
+# ---------------------------------------------------------
+
+class SerialReader(QThread):
+
+    received = Signal(str)
+    status = Signal(bool, str)
+
+    def __init__(self, port):
+        super().__init__()
+        self.port = port
+        self.running = True
+        self.uart = None
+
+    def run(self):
+
+        if serial is None:
+            self.status.emit(False, "PySerial is not installed")
+            return
+
+        try:
+            self.uart = serial.Serial(
+                self.port,
+                BAUD,
+                timeout=0.5
+            )
+
+            self.status.emit(
+                True,
+                f"Connected to {self.port}"
+            )
+
+            while self.running:
+
+                data = self.uart.readline()
+
+                if data:
+                    line = data.decode(
+                        "utf-8",
+                        errors="replace"
+                    ).strip()
+
+                    if line:
+                        self.received.emit(line)
+
+        except Exception as error:
+            self.status.emit(
+                False,
+                f"UART error: {error}"
+            )
+
+        finally:
+            if self.uart and self.uart.is_open:
+                self.uart.close()
+
+    def stop(self):
+        self.running = False
+        self.wait(2000)
+
+
+# ---------------------------------------------------------
+# COMPONENT STATUS CIRCLE
+# ---------------------------------------------------------
+
+class StatusCircle(QWidget):
+
+    def __init__(self, name, sensor=False):
+        super().__init__()
+
+        self.name = name
+        self.sensor = sensor
+
+        self.circle = QLabel()
+        self.circle.setFixedSize(82, 82)
+
+        self.name_label = QLabel(name)
+        self.name_label.setAlignment(Qt.AlignCenter)
+        self.name_label.setMinimumWidth(120)
+
+        self.value_label = QLabel("--")
+        self.value_label.setAlignment(Qt.AlignCenter)
+
+        self.status_label = QLabel("OFFLINE")
+        self.status_label.setAlignment(Qt.AlignCenter)
+
+        layout = QVBoxLayout(self)
+
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(6)
+
+        layout.addWidget(
+            self.circle,
+            alignment=Qt.AlignCenter
+        )
+
+        layout.addWidget(self.name_label)
+        layout.addWidget(self.value_label)
+        layout.addWidget(self.status_label)
+
+        if self.sensor:
+            self.value_label.setText("--")
+        else:
+            self.value_label.hide()
+
+        self.set_state("UNKNOWN")
+
+    def set_reading(self, value):
+        self.value_label.setText(str(value))
+
+    def set_info(self, information):
+        self.status_label.setText(information)
+
+    def set_state(self, state):
+
+        if state == "OK":
+            outline = BLUE
+            text = WHITE
+
+        elif state == "FAULT":
+            outline = RED
+            text = RED
+
+        else:
+            outline = GREY
+            text = GREY
+
+        self.circle.setStyleSheet(
+            f"""
+            background-color: {WHITE};
+            border: 2px solid {outline};
+            border-radius: 41px;
+            """
+        )
+
+        self.name_label.setStyleSheet(
+            f"color: {text}; font-size: 15px;"
+        )
+
+        self.value_label.setStyleSheet(
+            f"color: {WHITE}; font-size: 17px;"
+        )
+
+        self.status_label.setStyleSheet(
+            f"color: {text}; font-size: 13px;"
+        )
+
+
+# ---------------------------------------------------------
+# MAIN DASHBOARD
+# ---------------------------------------------------------
+
+class Dashboard(QMainWindow):
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.setWindowTitle(
+            "Thermal Tracking System"
+        )
+
+        self.resize(1200, 720)
+
+        self.reader = None
+        self.parts = {}
+
+        self.last_telemetry_time = None
+
+        LOG_PATH.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        self.make_ui()
+
+        # Detect missing sensor telemetry.
+        self.telemetry_timer = QTimer(self)
+        self.telemetry_timer.timeout.connect(
+            self.check_telemetry_timeout
+        )
+        self.telemetry_timer.start(1000)
+
+        self.log("Dashboard started.")
+
+    # -----------------------------------------------------
+    # USER INTERFACE
+    # -----------------------------------------------------
+
+    def make_ui(self):
+
+        self.setStyleSheet(
+            f"""
+            QMainWindow, QWidget {{
+                background-color: {BLACK};
+                color: {WHITE};
+            }}
+
+            QFrame#board, QFrame#logs {{
+                background-color: {BLACK};
+                border: 2px solid {BLUE};
+            }}
+
+            QLineEdit {{
+                background-color: #101010;
+                color: white;
+                border: 1px solid {BLUE};
+                padding: 6px;
+            }}
+
+            QPushButton {{
+                background-color: #101010;
+                color: white;
+                border: 1px solid {BLUE};
+                padding: 7px;
+            }}
+
+            QPushButton:disabled {{
+                color: #666666;
+                border-color: #555555;
+            }}
+
+            QTextEdit {{
+                background-color: black;
+                color: white;
+                border: none;
+                font-family: monospace;
+            }}
+            """
+        )
+
+        base = QWidget()
+        self.setCentralWidget(base)
+
+        outer = QHBoxLayout(base)
+
+        outer.setContentsMargins(18, 18, 18, 18)
+        outer.setSpacing(18)
+
+        # Main component board.
+        board = QFrame()
+        board.setObjectName("board")
+
+        grid = QGridLayout(board)
+
+        grid.setContentsMargins(20, 20, 20, 20)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(24)
+
+        for col in range(6):
+            grid.setColumnStretch(col, 1)
+
+        # Dashboard title.
+        title = QLabel(
+            "THERMAL TRACKING SYSTEM"
+        )
+
+        title.setAlignment(Qt.AlignCenter)
+
+        title.setStyleSheet(
+            "font-size: 22px; font-weight: bold;"
+        )
+
+        grid.addWidget(title, 0, 0, 1, 6)
+
+        # Component positions.
+        positions = {
+            "BLUE PILL": (1, 1),
+            "BLACK PILL": (1, 3),
+
+            "SENSOR 1": (2, 0),
+            "SENSOR 2": (2, 2),
+            "SENSOR 3": (2, 4),
+
+            "UART": (3, 1),
+            "SPI": (3, 3),
+        }
+
+        sensor_names = {
+            "SENSOR 1",
+            "SENSOR 2",
+            "SENSOR 3",
+        }
+
+        for name, (row, col) in positions.items():
+
+            component = StatusCircle(
+                name,
+                sensor=name in sensor_names
+            )
+
+            self.parts[name] = component
+
+            grid.addWidget(
+                component,
+                row,
+                col,
+                1,
+                2,
+                alignment=Qt.AlignCenter
+            )
+
+        # Space between component rows.
+        grid.setRowStretch(1, 2)
+        grid.setRowStretch(2, 2)
+        grid.setRowStretch(3, 2)
+
+        # Direction and servo information.
+        self.readings = QLabel(
+            "DIRECTION: --       SERVO: -- us"
+        )
+
+        self.readings.setAlignment(Qt.AlignCenter)
+
+        self.readings.setStyleSheet(
+            "font-size: 16px; padding: 10px;"
+        )
+
+        grid.addWidget(
+            self.readings,
+            4, 0, 1, 6
+        )
+
+        # UART controls.
+        controls = QHBoxLayout()
+
+        port_label = QLabel("UART PORT:")
+
+        self.port = QLineEdit(PORT_DEFAULT)
+        self.port.setMaximumWidth(190)
+
+        self.connect_button = QPushButton("CONNECT")
+        self.disconnect_button = QPushButton("DISCONNECT")
+
+        self.disconnect_button.setEnabled(False)
+
+        self.connect_button.clicked.connect(
+            self.connect_uart
+        )
+
+        self.disconnect_button.clicked.connect(
+            self.disconnect_uart
+        )
+
+        controls.addWidget(port_label)
+        controls.addWidget(self.port)
+        controls.addWidget(self.connect_button)
+        controls.addWidget(self.disconnect_button)
+
+        grid.addLayout(
+            controls,
+            5, 0, 1, 6
+        )
+
+        self.uart_text = QLabel(
+            "UART CONNECTION: OFFLINE"
+        )
+
+        self.uart_text.setAlignment(Qt.AlignCenter)
+
+        grid.addWidget(
+            self.uart_text,
+            6, 0, 1, 6
+        )
+
+        # Logging panel.
+        log_frame = QFrame()
+        log_frame.setObjectName("logs")
+
+        log_layout = QVBoxLayout(log_frame)
+
+        log_title = QLabel("SYSTEM LOGGING")
+
+        log_title.setAlignment(Qt.AlignCenter)
+
+        log_title.setStyleSheet(
+            "font-size: 19px; font-weight: bold;"
+        )
+
+        log_layout.addWidget(log_title)
+
+        self.log_box = QTextEdit()
+        self.log_box.setReadOnly(True)
+
+        log_layout.addWidget(self.log_box)
+
+        clear_button = QPushButton(
+            "CLEAR DISPLAY"
+        )
+
+        clear_button.clicked.connect(
+            self.log_box.clear
+        )
+
+        log_layout.addWidget(clear_button)
+
+        outer.addWidget(board, 3)
+        outer.addWidget(log_frame, 1)
+
+    # -----------------------------------------------------
+    # UART CONNECTION
+    # -----------------------------------------------------
+
+    def connect_uart(self):
+
+        if self.reader and self.reader.isRunning():
+            return
+
+        port_name = self.port.text().strip()
+
+        if not port_name:
+
+            QMessageBox.warning(
+                self,
+                "UART",
+                "Enter a UART device path."
+            )
+
+            return
+
+        self.reader = SerialReader(port_name)
+
+        self.reader.received.connect(
+            self.handle_line
+        )
+
+        self.reader.status.connect(
+            self.connection_status
+        )
+
+        self.reader.start()
+
+        self.connect_button.setEnabled(False)
+        self.disconnect_button.setEnabled(True)
+
+        self.log(
+            f"Opening {port_name} at {BAUD} baud."
+        )
+
+    def disconnect_uart(self):
+
+        if self.reader:
+
+            self.reader.stop()
+            self.reader = None
+
+        self.parts["UART"].set_state("UNKNOWN")
+        self.parts["UART"].set_info("OFFLINE")
+
+        self.uart_text.setText(
+            "UART CONNECTION: OFFLINE"
+        )
+
+        self.uart_text.setStyleSheet(
+            f"color: {GREY};"
+        )
+
+        self.connect_button.setEnabled(True)
+        self.disconnect_button.setEnabled(False)
+
+        self.log("UART disconnected.")
+
+    def connection_status(self, connected, message):
+
+        if connected:
+
+            self.parts["UART"].set_state("OK")
+            self.parts["UART"].set_info("ONLINE")
+
+            self.uart_text.setText(
+                "UART CONNECTION: ONLINE"
+            )
+
+            self.uart_text.setStyleSheet(
+                f"color: {BLUE};"
+            )
+
+        else:
+
+            self.parts["UART"].set_state("FAULT")
+            self.parts["UART"].set_info("OFFLINE")
+
+            self.uart_text.setText(
+                "UART CONNECTION: OFFLINE"
+            )
+
+            self.uart_text.setStyleSheet(
+                f"color: {RED};"
+            )
+
+            self.connect_button.setEnabled(True)
+            self.disconnect_button.setEnabled(False)
+
+        self.log(message)
+
+    # -----------------------------------------------------
+    # TELEMETRY PARSING
+    # -----------------------------------------------------
+
+    @staticmethod
+    def fields_from(line):
+
+        result = {}
+
+        for item in line.split(","):
+
+            if "=" in item:
+
+                key, value = item.split("=", 1)
+
+                result[key.strip().upper()] = (
+                    value.strip()
+                )
+
+        return result
+
+    def handle_line(self, line):
+
+        self.log("RX: " + line)
+
+        # Black Pill and Blue Pill status.
+        if line.startswith("BLACKPILL="):
+
+            data = self.fields_from(line)
+
+            black_online = (
+                data.get("BLACKPILL", "").upper()
+                == "ONLINE"
+            )
+
+            blue_online = (
+                data.get("BLUEPILL", "").upper()
+                == "ONLINE"
+            )
+
+            self.set_component_status(
+                "BLACK PILL",
+                black_online
+            )
+
+            self.set_component_status(
+                "BLUE PILL",
+                blue_online
+            )
+
+            # SPI status, if included in the message.
+            spi = data.get("SPI", "").upper()
+
+            if spi in ("OK", "ONLINE", "1"):
+                self.set_component_status("SPI", True)
+
+            elif spi in ("FAULT", "OFFLINE", "0"):
+                self.set_component_status("SPI", False)
+
+            return
+
+        # Sensor telemetry.
+        if line.startswith("THERMAL,"):
+
+            data = self.fields_from(
+                line[len("THERMAL,"):]
+            )
+
+            self.update_telemetry(data)
+            return
+
+        # Optional fault message.
+        if line.startswith("FAULT="):
+
+            name = (
+                line.split("=", 1)[1]
+                .strip()
+                .upper()
+                .replace(" ", "")
+            )
+
+            aliases = {
+                "SENSOR1": "SENSOR 1",
+                "SENSOR2": "SENSOR 2",
+                "SENSOR3": "SENSOR 3",
+                "BLUEPILL": "BLUE PILL",
+                "BLACKPILL": "BLACK PILL",
+            }
+
+            name = aliases.get(name, name)
+
+            if name in self.parts:
+
+                self.parts[name].set_state("FAULT")
+                self.parts[name].set_info("OFFLINE")
+
+            self.log("FAULT: " + name)
+            return
+
+        self.log("Unrecognized message format.")
+
+    # -----------------------------------------------------
+    # COMPONENT STATUS
+    # -----------------------------------------------------
+
+    def set_component_status(self, name, online):
+
+        component = self.parts[name]
+
+        if online:
+
+            component.set_state("OK")
+            component.set_info("ONLINE")
+
+        else:
+
+            component.set_state("FAULT")
+            component.set_info("OFFLINE")
+
+    # -----------------------------------------------------
+    # SENSOR AND SERVO DATA
+    # -----------------------------------------------------
+
+    def update_telemetry(self, data):
+
+        self.last_telemetry_time = datetime.now()
+
+        for number in range(1, 4):
+
+            key = f"S{number}"
+
+            sensor = self.parts[
+                f"SENSOR {number}"
+            ]
+
+            try:
+
+                value = int(data[key])
+
+                if value < 0 or value > 4095:
+                    raise ValueError
+
+                sensor.set_reading(value)
+                sensor.set_info("ONLINE")
+                sensor.set_state("OK")
+
+            except (KeyError, ValueError):
+
+                sensor.set_reading("--")
+                sensor.set_info("OFFLINE")
+                sensor.set_state("FAULT")
+
+                self.log(
+                    f"FAULT: Invalid {key} sensor reading."
+                )
+
+        direction = data.get(
+            "DIR",
+            "UNKNOWN"
+        )
+
+        servo = data.get(
+            "SERVO",
+            "--"
+        )
+
+        self.readings.setText(
+            f"DIRECTION: {direction}       "
+            f"SERVO: {servo} us"
+        )
+
+        # SPI status from telemetry.
+        spi = data.get("SPI", "").upper()
+
+        if spi in ("OK", "ONLINE", "1"):
+
+            self.set_component_status(
+                "SPI",
+                True
+            )
+
+        elif spi in ("FAULT", "OFFLINE", "0"):
+
+            self.set_component_status(
+                "SPI",
+                False
+            )
+
+    # -----------------------------------------------------
+    # TELEMETRY TIMEOUT
+    # -----------------------------------------------------
+
+    def check_telemetry_timeout(self):
+
+        if self.last_telemetry_time is None:
+            return
+
+        elapsed = (
+            datetime.now() - self.last_telemetry_time
+        ).total_seconds()
+
+        if elapsed > 3:
+
+            for number in range(1, 4):
+
+                sensor = self.parts[
+                    f"SENSOR {number}"
+                ]
+
+                sensor.set_reading("--")
+                sensor.set_info("OFFLINE")
+                sensor.set_state("FAULT")
+
+            self.last_telemetry_time = None
+
+            self.log(
+                "FAULT: Sensor telemetry timeout."
+            )
+
+    # -----------------------------------------------------
+    # EVENT LOGGING
+    # -----------------------------------------------------
+
+    def log(self, message):
+
+        line = (
+            f"[{datetime.now():%Y-%m-%d %H:%M:%S}] "
+            f"{message}"
+        )
+
+        self.log_box.append(line)
+
+        try:
+
+            with LOG_PATH.open(
+                "a",
+                encoding="utf-8"
+            ) as file:
+
+                file.write(line + "\n")
+
+        except OSError as error:
+
+            print(
+                f"Log file error: {error}",
+                file=sys.stderr
+            )
+
+    # -----------------------------------------------------
+    # APPLICATION CLOSE
+    # -----------------------------------------------------
+
+    def closeEvent(self, event):
+
+        if self.reader:
+
+            self.reader.stop()
+            self.reader = None
+
+        event.accept()
+
+
+# ---------------------------------------------------------
+# APPLICATION ENTRY POINT
+# ---------------------------------------------------------
+
+def main():
+
+    app = QApplication(sys.argv)
+
+    window = Dashboard()
+    window.showMaximized()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
